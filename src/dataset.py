@@ -43,6 +43,8 @@ def rgb_mask_to_class_indices(
     Returns:
         Class index mask of shape (H, W) with dtype int64.
     """
+    if mask_rgb.ndim != 3 or mask_rgb.shape[2] != 3:
+        raise ValueError("Mask must be an RGB array with shape H x W x 3")
     h, w = mask_rgb.shape[:2]
     class_mask = np.full((h, w), fill_value=ignore_index, dtype=np.int64)
 
@@ -96,6 +98,8 @@ class DeepGlobeDataset(Dataset):
             augment: Whether to apply data augmentation.
         """
         self.split = split
+        if split not in {"train", "val", "test"}:
+            raise ValueError(f"Unknown dataset split: {split}")
         self.config = config
         self.augment = augment
         self.ignore_index = config["data"]["ignore_index"]
@@ -111,6 +115,15 @@ class DeepGlobeDataset(Dataset):
         else:
             self.image_files = []
             print(f"Warning: Image directory not found: {self.img_dir}")
+
+        self.mask_files = []
+        for image_path in self.image_files:
+            mask_name = (image_path.name[:-8] + "_mask.png"
+                         if image_path.name.endswith("_sat.png") else image_path.name)
+            mask_path = self.mask_dir / mask_name
+            if not mask_path.is_file():
+                raise FileNotFoundError(f"Missing mask for {image_path.name}: {mask_path}")
+            self.mask_files.append(mask_path)
 
         # Get preprocessing function from encoder
         self.preprocess_fn = get_preprocessing_fn(config)
@@ -135,8 +148,7 @@ class DeepGlobeDataset(Dataset):
 
         # Derive mask path from image path
         # Image: xxx_sat.png → Mask: xxx_mask.png
-        mask_name = img_path.name.replace("_sat", "_mask")
-        mask_path = self.mask_dir / mask_name
+        mask_path = self.mask_files[idx]
 
         try:
             # Load image as RGB float32
@@ -151,6 +163,8 @@ class DeepGlobeDataset(Dataset):
             if mask_rgb is None:
                 raise ValueError(f"Could not read mask: {mask_path}")
             mask_rgb = cv2.cvtColor(mask_rgb, cv2.COLOR_BGR2RGB)
+            if image.shape[:2] != mask_rgb.shape[:2]:
+                raise ValueError("Image and mask dimensions must match")
 
             # Convert RGB mask to class indices
             mask = rgb_mask_to_class_indices(mask_rgb, self.ignore_index)
