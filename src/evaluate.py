@@ -10,6 +10,7 @@ Usage:
 """
 
 import argparse
+import json
 from pathlib import Path
 from typing import Dict
 
@@ -161,6 +162,7 @@ def main() -> None:
         default="checkpoints/best.pth",
         help="Path to model checkpoint (default: checkpoints/best.pth)",
     )
+    parser.add_argument("--output", type=Path, help="Optional path for a JSON evaluation report.")
     args = parser.parse_args()
 
     # Load config
@@ -169,7 +171,7 @@ def main() -> None:
             config = yaml.safe_load(f)
     except Exception as e:
         print(f"Error loading config: {e}")
-        return
+        raise SystemExit(1)
 
     device = get_device()
     print(f"Using device: {device}")
@@ -188,11 +190,11 @@ def main() -> None:
         )
     except Exception as e:
         print(f"Error loading dataset: {e}")
-        return
+        raise SystemExit(1)
 
     if len(dataset) == 0:
         print(f"Error: {args.split} dataset is empty.")
-        return
+        raise SystemExit(1)
 
     print(f"Dataset size: {len(dataset)} samples")
 
@@ -202,10 +204,21 @@ def main() -> None:
         model = load_checkpoint(model, args.checkpoint, device)
     except Exception as e:
         print(f"Error loading model: {e}")
-        return
+        raise SystemExit(1)
 
     # Evaluate
     metrics = evaluate_dataset(model, dataloader, config, device)
+    if args.output is not None:
+        report = {
+            "checkpoint": args.checkpoint,
+            "split": args.split,
+            "sample_count": len(dataset),
+            "class_names": config["class_names"],
+            "metrics": metrics,
+        }
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+        print(f"Saved evaluation report: {args.output}")
 
 
 if __name__ == "__main__":

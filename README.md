@@ -197,8 +197,11 @@ statistics instead of retaining every predicted mask in memory. Unknown pixels
 are excluded, and an empty or entirely unlabeled split produces a clear error.
 
 ```bash
-python src/evaluate.py --config config.yaml --split test --checkpoint checkpoints/best.pth
+python src/evaluate.py --config config.yaml --split test --checkpoint checkpoints/best.pth --output outputs/evaluation.json
 ```
+
+The optional JSON report includes the checkpoint path, evaluated split, sample
+count, class names, and all per-class and aggregate metrics for comparing runs.
 
 ---
 
