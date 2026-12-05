@@ -80,6 +80,14 @@ This project natively supports the **DeepGlobe Land Cover Classification Challen
 python data_prep.py --config config.yaml
 ```
 
+Preparation searches nested dataset folders and rejects duplicate sample names,
+invalid split fractions, and datasets too small to populate all three splits.
+It checks that each image and mask have matching dimensions before resizing.
+To prepare again with a different split or seed, choose a new `data.processed_dir`
+or move the previous processed dataset first. Existing split files are protected
+to avoid mixing old training samples into validation or test data. Failed image
+or mask writes produce a failing command instead of a misleading success report.
+
 ### 3. Model Training (Optional)
 
 > **Model weights are not bundled.** Train a model using the steps below, or place a compatible AeroSeg checkpoint at `checkpoints/best.pth`. ImageNet encoder weights alone do not provide a trained land-cover classifier. Checkpoint inference runs without downloading encoder weights.

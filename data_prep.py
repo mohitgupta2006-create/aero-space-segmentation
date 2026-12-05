@@ -10,6 +10,7 @@ Usage:
 """
 
 import argparse
+import math
 import random
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -40,7 +41,7 @@ def load_config(config_path: str) -> Dict:
 def collect_image_mask_pairs(raw_dir: Path) -> List[Tuple[Path, Path]]:
     """Collect all satellite image and mask pairs from raw directories.
 
-    Walks data/raw/train/ and data/raw/valid/ to find *_sat.jpg + *_mask.png pairs.
+    Recursively find *_sat.jpg + *_mask.png pairs, including nested Kaggle layouts.
 
     Args:
         raw_dir: Path to the raw data directory (e.g., data/raw/).
@@ -49,33 +50,21 @@ def collect_image_mask_pairs(raw_dir: Path) -> List[Tuple[Path, Path]]:
         List of (image_path, mask_path) tuples.
     """
     pairs = []
-    search_dirs = []
-
-    # Look for train and valid subdirectories
-    for subdir_name in ["train", "valid", "test"]:
-        subdir = raw_dir / subdir_name
-        if subdir.exists():
-            search_dirs.append(subdir)
-
-    # Also check the raw_dir itself (in case images are directly there)
-    if not search_dirs:
-        search_dirs.append(raw_dir)
-
-    for search_dir in search_dirs:
-        sat_images = sorted(search_dir.glob("*_sat.jpg"))
-        for sat_path in sat_images:
-            # Derive mask filename: replace _sat.jpg with _mask.png
-            stem = sat_path.stem.replace("_sat", "_mask")
-            mask_path = sat_path.parent / f"{stem}.png"
-
-            if mask_path.exists():
-                pairs.append((sat_path, mask_path))
-            else:
-                print(f"Warning: No matching mask for {sat_path.name}, skipping.")
+    sample_names = {}
+    for sat_path in sorted(raw_dir.rglob("*_sat.jpg")):
+        mask_path = sat_path.with_name(sat_path.name[:-8] + "_mask.png")
+        if not mask_path.exists():
+            print(f"Warning: No matching mask for {sat_path.name}, skipping.")
+            continue
+        key = sat_path.stem.casefold()
+        if key in sample_names:
+            raise ValueError(f"Duplicate sample name {sat_path.name}: "
+                             f"{sample_names[key]} and {sat_path}. Use unique sample IDs.")
+        sample_names[key] = sat_path
+        pairs.append((sat_path, mask_path))
 
     if not pairs:
         print(f"Warning: No image-mask pairs found in {raw_dir}")
-        print(f"  Searched directories: {[str(d) for d in search_dirs]}")
         print("  Expected pattern: *_sat.jpg + *_mask.png")
 
     return pairs
@@ -104,6 +93,10 @@ def resize_pair(
         mask = cv2.imread(str(mask_path), cv2.IMREAD_COLOR)
         if mask is None:
             raise ValueError(f"Could not read mask: {mask_path}")
+        if image.shape[:2] != mask.shape[:2]:
+            raise ValueError("Image and mask dimensions must match before resizing")
+        if img_size <= 0:
+            raise ValueError("Target image size must be positive")
 
         # Resize image with INTER_AREA (best for downsampling)
         resized_image = cv2.resize(
@@ -138,13 +131,18 @@ def split_data(
     Returns:
         Dictionary with 'train', 'val', 'test' keys mapping to lists of pairs.
     """
-    random.seed(random_seed)
+    if (not math.isfinite(train_split) or not math.isfinite(val_split)
+            or train_split <= 0 or val_split <= 0 or train_split + val_split >= 1):
+        raise ValueError("Train and validation fractions must be positive and sum to less than 1")
     shuffled = pairs.copy()
-    random.shuffle(shuffled)
+    random.Random(random_seed).shuffle(shuffled)
 
     n = len(shuffled)
     n_train = int(n * train_split)
     n_val = int(n * val_split)
+    if min(n_train, n_val, n - n_train - n_val) == 0:
+        raise ValueError("Not enough samples for non-empty train/val/test splits; "
+                         "add samples or adjust the split fractions")
 
     splits = {
         "train": shuffled[:n_train],
@@ -153,6 +151,18 @@ def split_data(
     }
 
     return splits
+
+
+def validate_output_directory(output_dir: Path) -> None:
+    """Prevent old split files leaking into a newly prepared dataset."""
+    for split in ("train", "val", "test"):
+        for kind in ("images", "masks"):
+            directory = output_dir / split / kind
+            if directory.exists() and any(directory.iterdir()):
+                raise FileExistsError(
+                    f"Processed data already exists in {directory}. Choose a new "
+                    "data.processed_dir or move the old dataset before preparing again."
+                )
 
 
 def process_and_save(
@@ -186,8 +196,10 @@ def process_and_save(
             out_img_path = img_dir / f"{img_path.stem}.png"
             out_mask_path = mask_dir / f"{mask_path.stem}.png"
 
-            cv2.imwrite(str(out_img_path), resized_img)
-            cv2.imwrite(str(out_mask_path), resized_mask)
+            if not cv2.imwrite(str(out_img_path), resized_img):
+                raise OSError(f"Could not write image: {out_img_path}")
+            if not cv2.imwrite(str(out_mask_path), resized_mask):
+                raise OSError(f"Could not write mask: {out_mask_path}")
             success_count += 1
 
         except Exception as e:
@@ -237,10 +249,11 @@ def main() -> None:
     if not pairs:
         print("No data found. Please download the DeepGlobe dataset and place it in:")
         print(f"  {raw_dir}/train/  (with *_sat.jpg and *_mask.png files)")
-        return
+        raise SystemExit(1)
 
     # Split data
     splits = split_data(pairs, train_split, val_split, random_seed)
+    validate_output_directory(processed_dir)
 
     # Process and save each split
     print("Resizing and saving...")
@@ -248,6 +261,9 @@ def main() -> None:
     for split_name, split_pairs in splits.items():
         count = process_and_save(split_pairs, processed_dir, split_name, img_size)
         summary[split_name] = count
+
+    if sum(summary.values()) != len(pairs):
+        raise SystemExit("Dataset preparation failed for some samples. See errors above.")
 
     # Print summary
     print("\n" + "=" * 60)
