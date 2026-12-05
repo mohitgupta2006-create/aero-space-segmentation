@@ -11,10 +11,11 @@ Usage:
 
 import argparse
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict
 
 import torch
 import torch.nn as nn
+from torchmetrics import MetricCollection
 from torchmetrics.classification import (
     MulticlassAccuracy,
     MulticlassFBetaScore,
@@ -25,7 +26,7 @@ import yaml
 import sys
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
-from src.dataset import get_dataloaders, DeepGlobeDataset
+from src.dataset import DeepGlobeDataset
 from src.model import get_model, load_checkpoint
 from torch.utils.data import DataLoader
 
@@ -43,77 +44,39 @@ def get_device() -> str:
     return "cpu"
 
 
+def _create_metrics(num_classes: int, ignore_index: int, device: str) -> MetricCollection:
+    """Keep only confusion-matrix statistics, independent of dataset size."""
+    options = {"num_classes": num_classes, "ignore_index": ignore_index}
+    return MetricCollection({
+        "per_class_iou": MulticlassJaccardIndex(**options, average="none"),
+        "miou": MulticlassJaccardIndex(**options, average="macro"),
+        "per_class_dice": MulticlassFBetaScore(**options, beta=1.0, average="none"),
+        "mean_dice": MulticlassFBetaScore(**options, beta=1.0, average="macro"),
+        "accuracy": MulticlassAccuracy(**options, average="micro"),
+    }).to(device)
+
+
+def _metric_results(metrics: MetricCollection) -> Dict:
+    results = {name: value.cpu().tolist() for name, value in metrics.compute().items()}
+    results["per_class_f1"] = results["per_class_dice"].copy()
+    results["macro_f1"] = results["mean_dice"]
+    return results
+
+
 def compute_metrics(
     pred: torch.Tensor,
     target: torch.Tensor,
     num_classes: int,
     ignore_index: int,
 ) -> Dict:
-    """Compute segmentation metrics from predictions and targets.
-
-    Args:
-        pred: Predicted class indices tensor of shape (N,) or (N, H, W).
-        target: Ground truth class indices tensor, same shape as pred.
-        num_classes: Number of segmentation classes.
-        ignore_index: Index value to ignore in metric computation.
-
-    Returns:
-        Dictionary with per-class and aggregate metrics.
-    """
-    device = pred.device
-
-    # Flatten tensors
-    pred_flat = pred.flatten()
-    target_flat = target.flatten()
-
-    # Per-class IoU
-    iou_per_class = MulticlassJaccardIndex(
-        num_classes=num_classes, ignore_index=ignore_index, average="none"
-    ).to(device)
-    iou_per_class.update(pred_flat, target_flat)
-    per_class_iou = iou_per_class.compute().cpu().tolist()
-
-    # Mean IoU
-    iou_mean = MulticlassJaccardIndex(
-        num_classes=num_classes, ignore_index=ignore_index, average="macro"
-    ).to(device)
-    iou_mean.update(pred_flat, target_flat)
-    miou = iou_mean.compute().item()
-
-    # Per-class Dice (F1 beta=1)
-    dice_per_class = MulticlassFBetaScore(
-        num_classes=num_classes, beta=1.0, ignore_index=ignore_index, average="none"
-    ).to(device)
-    dice_per_class.update(pred_flat, target_flat)
-    per_class_dice = dice_per_class.compute().cpu().tolist()
-
-    # Mean Dice
-    dice_mean = MulticlassFBetaScore(
-        num_classes=num_classes, beta=1.0, ignore_index=ignore_index, average="macro"
-    ).to(device)
-    dice_mean.update(pred_flat, target_flat)
-    mean_dice = dice_mean.compute().item()
-
-    # Per-class F1 (same as Dice for binary/multiclass)
-    per_class_f1 = per_class_dice.copy()
-    macro_f1 = mean_dice
-
-    # Accuracy
-    acc_metric = MulticlassAccuracy(
-        num_classes=num_classes, ignore_index=ignore_index, average="micro"
-    ).to(device)
-    acc_metric.update(pred_flat, target_flat)
-    accuracy = acc_metric.compute().item()
-
-    return {
-        "per_class_iou": per_class_iou,
-        "miou": miou,
-        "per_class_dice": per_class_dice,
-        "mean_dice": mean_dice,
-        "per_class_f1": per_class_f1,
-        "macro_f1": macro_f1,
-        "accuracy": accuracy,
-    }
+    """Compute IoU, Dice/F1 and accuracy, excluding unknown target pixels."""
+    if pred.shape != target.shape:
+        raise ValueError("Prediction and target shapes must match")
+    if not torch.any(target != ignore_index):
+        raise ValueError("No labeled pixels available for evaluation")
+    metrics = _create_metrics(num_classes, ignore_index, pred.device)
+    metrics.update(pred, target)
+    return _metric_results(metrics)
 
 
 @torch.no_grad()
@@ -125,7 +88,7 @@ def evaluate_dataset(
 ) -> Dict:
     """Evaluate the model on a full dataset split.
 
-    Accumulates predictions and computes metrics over the entire split.
+    Updates fixed-size metric statistics per batch without retaining masks.
 
     Args:
         model: The trained segmentation model (in eval mode).
@@ -141,25 +104,20 @@ def evaluate_dataset(
     ignore_index = config["data"]["ignore_index"]
     class_names = config["class_names"]
 
-    all_preds = []
-    all_targets = []
+    accumulator = _create_metrics(num_classes, ignore_index, device)
+    labeled_pixels = 0
 
     for batch in tqdm(dataloader, desc="Evaluating"):
         images = batch["image"].to(device)
         masks = batch["mask"].to(device)
-
         logits = model(images)
         preds = logits.argmax(dim=1)
+        labeled_pixels += int((masks != ignore_index).sum().item())
+        accumulator.update(preds, masks)
 
-        all_preds.append(preds.cpu())
-        all_targets.append(masks.cpu())
-
-    # Concatenate all predictions
-    all_preds = torch.cat(all_preds, dim=0)
-    all_targets = torch.cat(all_targets, dim=0)
-
-    # Compute metrics
-    metrics = compute_metrics(all_preds, all_targets, num_classes, ignore_index)
+    if labeled_pixels == 0:
+        raise ValueError("No labeled pixels available for evaluation; check the dataset split")
+    metrics = _metric_results(accumulator)
 
     # Print formatted table
     print("\n" + "=" * 55)

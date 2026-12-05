@@ -184,6 +184,10 @@ The pipeline evaluates model performance using standard geospatial computer visi
 * **Dice Coefficient / F1 Score**: Measures harmonic mean of precision and recall.
 * **Pixel Accuracy**: Overall pixel correctness across all classes.
 
+Evaluation updates metrics one batch at a time, keeping fixed-size confusion
+statistics instead of retaining every predicted mask in memory. Unknown pixels
+are excluded, and an empty or entirely unlabeled split produces a clear error.
+
 ```bash
 python src/evaluate.py --config config.yaml --split test --checkpoint checkpoints/best.pth
 ```
