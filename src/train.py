@@ -77,6 +77,8 @@ def train_one_epoch(
     for batch in pbar:
         images = batch["image"].to(device)
         masks = batch["mask"].to(device)
+        if not torch.any(masks != ce_loss_fn.ignore_index):
+            continue
 
         optimizer.zero_grad()
 
@@ -86,6 +88,8 @@ def train_one_epoch(
                 ce = ce_loss_fn(logits, masks)
                 dice = dice_loss_fn(logits, masks)
                 loss = 0.5 * ce + 0.5 * dice
+            if not torch.isfinite(loss):
+                raise ValueError("Training loss is not finite; check images and labels")
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
@@ -97,6 +101,8 @@ def train_one_epoch(
             ce = ce_loss_fn(logits, masks)
             dice = dice_loss_fn(logits, masks)
             loss = 0.5 * ce + 0.5 * dice
+            if not torch.isfinite(loss):
+                raise ValueError("Training loss is not finite; check images and labels")
 
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
@@ -106,7 +112,9 @@ def train_one_epoch(
         num_batches += 1
         pbar.set_postfix(loss=f"{loss.item():.4f}")
 
-    return total_loss / max(num_batches, 1)
+    if num_batches == 0:
+        raise ValueError("Training epoch contains no labeled pixels")
+    return total_loss / num_batches
 
 
 @torch.no_grad()
@@ -145,11 +153,15 @@ def validate(
     for batch in pbar:
         images = batch["image"].to(device)
         masks = batch["mask"].to(device)
+        if not torch.any(masks != ignore_index):
+            continue
 
         logits = model(images)
         ce = ce_loss_fn(logits, masks)
         dice = dice_loss_fn(logits, masks)
         loss = 0.5 * ce + 0.5 * dice
+        if not torch.isfinite(loss):
+            raise ValueError("Validation loss is not finite; check images and labels")
 
         total_loss += loss.item()
         num_batches += 1
@@ -157,7 +169,9 @@ def validate(
         preds = logits.argmax(dim=1)
         iou_metric.update(preds, masks)
 
-    avg_loss = total_loss / max(num_batches, 1)
+    if num_batches == 0:
+        raise ValueError("Validation split contains no labeled pixels")
+    avg_loss = total_loss / num_batches
     miou = iou_metric.compute().item()
 
     return avg_loss, miou
@@ -265,6 +279,8 @@ def main() -> None:
     if len(train_loader.dataset) == 0:
         print("Error: Training dataset is empty. Run data_prep.py first.")
         return
+    if len(val_loader.dataset) == 0:
+        raise SystemExit("Validation dataset is empty. Run data_prep.py first.")
 
     # Create model
     print("Creating model...")
